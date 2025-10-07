@@ -75,7 +75,7 @@ def setup_argparse():
 
     # Training arguments
     parser.add_argument(
-        "--batch-size", type=int, default=4, help="Batch size for training"
+        "--batch-size", type=int, default=16, help="Batch size for training"
     )
     parser.add_argument(
         "--learning-rate",
@@ -288,8 +288,8 @@ def main():
         print_available_devices()
 
     # Initialize device manager
-    device_manager = get_device_manager(args.device, args.force_cpu)
-    logger.info(f"Using device: {device_manager.device}")
+    #device_manager = get_device_manager(args.device, args.force_cpu)
+    #logger.info(f"Using device: {device_manager.device}")
 
     # Load data files
     logger.info(f"Loading data from: {args.data_path}")
@@ -391,8 +391,8 @@ def main():
 
     # Generate predictions
     logger.info("Generating predictions...")
-    y_train_pred = predict_with_model(model, x_train, args.batch_size, device_manager)
-    y_test_pred = predict_with_model(model, x_test, args.batch_size, device_manager)
+    y_train_pred = predict_with_model(model, x_train, args.batch_size) #device_manager)
+    y_test_pred = predict_with_model(model, x_test, args.batch_size) # device_manager)
 
     # Save results
     curr_time = datetime.now().strftime("%Y%m%dT%H:%M:%S.%f")
@@ -433,15 +433,15 @@ def main():
     logger.info("Training completed successfully!")
 
     # Print final device memory usage if CUDA
-    if device_manager.device.type == "cuda":
-        import torch
-
-        logger.info(
-            f"Final GPU memory usage: {torch.cuda.memory_allocated(device_manager.device) / 1e9:.1f} GB"
-        )
+#    if device_manager.device.type == "cuda":
+#        import torch
+#
+#        logger.info(
+#            f"Final GPU memory usage: {torch.cuda.memory_allocated(device_manager.device) / 1e9:.1f} GB"
+#        )
 
     # Clear cache
-    device_manager.clear_cache()
+#    device_manager.clear_cache()
 
 
 if __name__ == "__main__":

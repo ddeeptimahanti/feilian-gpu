@@ -41,17 +41,36 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import optim
-from torch.nn.parallel import DataParallel
+#from torch.nn.parallel import DataParallel
 from torch.utils.data import TensorDataset
 
-from .device_manager import DeviceManager
+#from .device_manager import DeviceManager
+
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, DistributedSampler
 
 # ============================================================================
 # Utility Functions
 # ============================================================================
 
+def setup_distributed():
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        dist.init_process_group(
+            backend="nccl",  # use "gloo" if no GPUs
+            init_method="env://")
+        local_rank = int(os.environ["RANK"])
+        print(f"[Setup] Rank {dist.get_rank()} using GPU {local_rank}")
+        return True
+    else:
+        print("[Setup] Running without torch.distributed")
+        return False
 
-def predict_with_model(model, x, batch_size=8, device_manager=None):
+
+def cleanup_ddp():
+     dist.destroy_process_group()
+
+def predict_with_model(model, x, batch_size):
     """
     Generates predictions using the provided model on the input data.
 
@@ -64,20 +83,16 @@ def predict_with_model(model, x, batch_size=8, device_manager=None):
     Returns:
         numpy.ndarray: The predicted output corresponding to the input data.
     """
-    if device_manager is None:
-        from .device_manager import get_device_manager
 
-        device_manager = get_device_manager()
-
-    device = device_manager.device
-    model = model.to(device)
+    model = model.cuda()
+    device = next(model.parameters()).device  # get model device
     model.eval()
 
     y = np.empty(np.shape(x))
 
     # Create dataset and dataloader
     dataset = TensorDataset(torch.tensor(x, dtype=torch.float32))
-    x_loader = device_manager.create_dataloader(dataset, batch_size, shuffle=False)
+    x_loader = DataLoader(dataset, batch_size, shuffle=False)
 
     idx = 0
     with torch.no_grad():
@@ -125,10 +140,13 @@ def train_network_model_with_adam(
     Returns:
         torch.nn.Module: The trained neural network model.
     """
-    # Initialize device manager
-    device_manager = DeviceManager(device_preference)
-    device = device_manager.device
-    device_manager.print_device_info()
+    distributed = setup_distributed()
+    local_rank = int(os.environ["RANK"])
+
+    if distributed and local_rank == 0:
+        print("[Main] DDP initialized successfully")
+    elif not distributed:
+        print("[Main] Single-process run")
 
     # Prepare data
     if isinstance(x_train, np.ndarray):
@@ -138,19 +156,27 @@ def train_network_model_with_adam(
 
     # Create dataset and dataloader
     dataset = TensorDataset(x_train, y_train)
-    train_loader = device_manager.create_dataloader(dataset, batch_size, shuffle=True)
-
-    # Optimize model for device
-    model = device_manager.optimize_model(
-        model, use_compile=False
-    )  # Disable compile for stability
+    sampler = None
+    local_rank = int(os.environ["RANK"])
+    device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+    if distributed:
+        sampler = DistributedSampler(dataset)
+        size = dist.get_world_size()
+        bsz = int(batch_size / float(size))
+        train_loader = DataLoader(dataset, batch_size=bsz, sampler=sampler)
+        print(f"Rank {dist.get_rank()} using device {device}")
+        model = model.cuda()
+        model = DDP(model)
+    else:
+        train_loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+        model = model.to(device)
 
     # Setup optimizer
     optimizer = optim.Adam(model.parameters(), lr=lr)
 
     # Setup mixed precision training for CUDA
     scaler = None
-    if use_mixed_precision and device.type == "cuda":
+    if use_mixed_precision and local_rank == 0 and device.type == "cuda":
         try:
             from torch.cuda.amp import GradScaler, autocast
 
@@ -165,20 +191,22 @@ def train_network_model_with_adam(
     best_loss = float("inf")
 
     # Create model directory
-    if not os.path.exists(model_dir):
+    if (not distributed or dist.get_rank() == 0) and not os.path.exists(model_dir):
         os.makedirs(model_dir)
 
     for epoch in range(num_epochs):
+        if sampler is not None:
+            sampler.set_epoch(epoch)
         total_loss, total_numel = 0.0, 0
 
         for x, y in train_loader:
-            x, y = x.to(device), y.to(device)
+            x, y = x.cuda(), y.cuda()
             optimizer.zero_grad()
 
             # Forward pass with optional mixed precision
             if scaler is not None:
                 with autocast():
-                    loss = criterion(model(x), y)
+                    loss = criterion(model(x).cuda(), y)
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
                 scaler.update()
@@ -207,27 +235,25 @@ def train_network_model_with_adam(
             count = 0
 
         # Save checkpoint
-        if save_checkpoints and (epoch + 1) % checkpoint_interval == 0:
+        if save_checkpoints and (epoch + 1) % checkpoint_interval == 0 and (not distributed or dist.get_rank() == 0):
             checkpoint_path = f"{model_dir}/checkpoint_epoch_{epoch + 1}.pth"
-            save_checkpoint(
-                model, optimizer, epoch + 1, avg_train_loss, checkpoint_path
-            )
+            if dist.get_rank() == 0:
+                save_checkpoint(
+                    model, optimizer, epoch + 1, avg_train_loss, checkpoint_path
+                )
 
         # Save best model
-        if avg_train_loss < best_loss:
+        if avg_train_loss < best_loss and (not distributed or dist.get_rank() == 0):
             best_loss = avg_train_loss
             best_model_path = f"{model_dir}/best_model.pth"
             save_model_state(model, best_model_path)
 
-        # Clear cache periodically
-        if (epoch + 1) % 100 == 0:
-            device_manager.clear_cache()
-
     # Save final model
-    curr_time = datetime.now().strftime("%Y%m%dT%H:%M:%S")
-    final_model_path = f"{model_dir}/feilian_net_{curr_time}.pth"
-    save_model_state(model, final_model_path)
-    print(f"Model saved to {final_model_path}")
+    if (not distributed or dist.get_rank() == 0):
+        curr_time = datetime.now().strftime("%Y%m%dT%H:%M:%S")
+        final_model_path = f"{model_dir}/feilian_net_{curr_time}.pth"
+        save_model_state(model, final_model_path)
+        print(f"Model saved to {final_model_path}")
 
     return model
 
@@ -236,9 +262,9 @@ def save_checkpoint(model, optimizer, epoch, loss, path):
     """Save training checkpoint."""
     # Handle DataParallel models
     model_state = (
-        model.module.state_dict()
-        if isinstance(model, DataParallel)
-        else model.state_dict()
+        model.state_dict()
+        if isinstance(model, DDP)
+        else model.module.state_dict()
     )
 
     checkpoint = {
@@ -256,9 +282,9 @@ def save_model_state(model, path):
     """Save only model state dict."""
     # Handle DataParallel models
     model_state = (
-        model.module.state_dict()
-        if isinstance(model, DataParallel)
-        else model.state_dict()
+        model.state_dict()
+        if isinstance(model, DDP)
+        else model.module.state_dict()
     )
     torch.save(model_state, path)
 
